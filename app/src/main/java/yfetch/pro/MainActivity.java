@@ -21,6 +21,7 @@ import android.view.View;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.PickVisualMediaRequest;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
@@ -36,6 +37,14 @@ public class MainActivity extends AppCompatActivity {
     private int downloadNotifId = 9000;
     private ValueCallback<Uri[]> fileChooserCallback;
     private ActivityResultLauncher<Intent> fileChooserLauncher;
+    // Photo Picker contracts (used only to build the intent and parse the result)
+    private final androidx.activity.result.contract.ActivityResultContract<PickVisualMediaRequest, ?> pickSingleContract =
+        new ActivityResultContracts.PickVisualMedia();
+    private final androidx.activity.result.contract.ActivityResultContract<PickVisualMediaRequest, ?> pickMultipleContract =
+        new ActivityResultContracts.PickMultipleVisualMedia(MAX_PICK_ITEMS);
+    private androidx.activity.result.contract.ActivityResultContract<PickVisualMediaRequest, ?> pickerContract;
+    // Max photos/videos selectable at once when the page allows multiple files (must be 2..100).
+    private static final int MAX_PICK_ITEMS = 30;
     private PermissionRequest pendingWebPermissionRequest;
 
     // Pending download details (queued while rewarded ad is shown)
@@ -142,11 +151,17 @@ public class MainActivity extends AppCompatActivity {
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> filePathCallback, FileChooserParams params) {
                 if (fileChooserCallback != null) fileChooserCallback.onReceiveValue(null);
                 fileChooserCallback = filePathCallback;
-                Intent intent = params.createIntent();
-                // Force uploads to image/*, video/* only (configured in Git2App)
-                intent.setType("*/*");
-                intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "image/*", "video/*" });
                 try {
+                    // Uploads are limited to photos/videos: use the system Photo Picker
+                    // (no storage permission needed). On devices without it, AndroidX falls
+                    // back to the system document picker automatically.
+                    String[] accept = params.getAcceptTypes();
+                    boolean multiple = params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
+                    pickerContract = multiple ? pickMultipleContract : pickSingleContract;
+                    PickVisualMediaRequest req = new PickVisualMediaRequest.Builder()
+                        .setMediaType(visualMediaTypeFor(accept))
+                        .build();
+                    Intent intent = pickerContract.createIntent(MainActivity.this, req);
                     fileChooserLauncher.launch(intent);
                     return true;
                 } catch (Exception e) {
@@ -257,11 +272,40 @@ public class MainActivity extends AppCompatActivity {
             new ActivityResultContracts.StartActivityForResult(),
             result -> {
                 if (fileChooserCallback == null) return;
-                Uri[] uris = WebChromeClient.FileChooserParams.parseResult(result.getResultCode(), result.getData());
+                Uri[] uris = null;
+                java.util.ArrayList<Uri> picked = new java.util.ArrayList<>();
+                if (pickerContract != null && result.getResultCode() == RESULT_OK) {
+                    Object parsed = pickerContract.parseResult(result.getResultCode(), result.getData());
+                    if (parsed instanceof Uri) {
+                        picked.add((Uri) parsed);
+                    } else if (parsed instanceof java.util.List) {
+                        for (Object o : (java.util.List<?>) parsed) {
+                            if (o instanceof Uri) picked.add((Uri) o);
+                        }
+                    }
+                }
+                if (!picked.isEmpty()) uris = picked.toArray(new Uri[0]);
                 fileChooserCallback.onReceiveValue(uris);
                 fileChooserCallback = null;
+                pickerContract = null;
             }
         );
+    }
+
+    /** Picks ImageOnly / VideoOnly / ImageAndVideo from the page's accept types. */
+    private ActivityResultContracts.PickVisualMedia.VisualMediaType visualMediaTypeFor(String[] accept) {
+        boolean image = false, video = false;
+        if (accept != null) {
+            for (String a : accept) {
+                if (a == null) continue;
+                String t = a.trim().toLowerCase(java.util.Locale.ROOT);
+                if (t.startsWith("image/")) image = true;
+                else if (t.startsWith("video/")) video = true;
+            }
+        }
+        if (image && !video) return ActivityResultContracts.PickVisualMedia.ImageOnly.INSTANCE;
+        if (video && !image) return ActivityResultContracts.PickVisualMedia.VideoOnly.INSTANCE;
+        return ActivityResultContracts.PickVisualMedia.ImageAndVideo.INSTANCE;
     }
 
     private void createNotificationChannel() {
@@ -322,24 +366,13 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void requestRuntimePermissions() {
+        // Photos/videos are picked through the system Photo Picker, so no READ_MEDIA_* /
+        // READ_EXTERNAL_STORAGE permission is requested here.
         java.util.ArrayList<String> needed = new java.util.ArrayList<>();
-        String[] candidates;
-        if (Build.VERSION.SDK_INT >= 33) {
-            candidates = new String[] {
-                Manifest.permission.CAMERA,
-                Manifest.permission.RECORD_AUDIO,
-                Manifest.permission.READ_MEDIA_IMAGES,
-                Manifest.permission.READ_MEDIA_VIDEO,
-                Manifest.permission.READ_MEDIA_AUDIO
-            };
-
-        } else {
-            candidates = new String[] {
-                Manifest.permission.CAMERA,
-                Manifest.permission.RECORD_AUDIO,
-                Manifest.permission.READ_EXTERNAL_STORAGE
-            };
-        }
+        String[] candidates = new String[] {
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO
+        };
         for (String p : candidates) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) needed.add(p);
         }
