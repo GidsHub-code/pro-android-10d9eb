@@ -53,9 +53,28 @@ public class MainActivity extends AppCompatActivity {
     private String pendingDlContentDisposition;
     private String pendingDlMimeType;
     private long pendingDlContentLength;
-    private String pendingBlobUrl;
-    private String pendingBlobMime;
-    private String pendingBlobDisposition;
+
+    /**
+     * A blob:/data: download. The bytes are grabbed from the page IMMEDIATELY (before the
+     * rewarded ad), because pages usually revoke blob URLs seconds after the click and the
+     * ad takes longer than that. The file is saved once BOTH the ad is done AND bytes are in.
+     */
+    private static class PendingBlob {
+        final int id;
+        final int notifId;
+        String mime;
+        String disposition;
+        String sourceUrl;
+        final java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+        boolean dataReady = false;
+        boolean adDone = false;
+        boolean finished = false;
+        String error = null;
+        PendingBlob(int id, int notifId) { this.id = id; this.notifId = notifId; }
+    }
+    private final java.util.concurrent.ConcurrentHashMap<Integer, PendingBlob> pendingBlobs =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    private int blobSeq = 0;
 
     private static final String START_URL = "https://yfetch.nnadigideon17.workers.dev";
     private static final String HOST = "yfetch.nnadigideon17.workers.dev";
@@ -395,24 +414,102 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void queueBlobDownloadWithReward(String url, String mimetype, String contentDisposition) {
-        pendingBlobUrl = url;
-        pendingBlobMime = mimetype;
-        pendingBlobDisposition = contentDisposition;
-        showRewardedAdThen(this::startPendingBlobDownload);
+        final PendingBlob p = new PendingBlob(++blobSeq, nextDownloadNotifId());
+        p.mime = mimetype;
+        p.disposition = contentDisposition;
+        p.sourceUrl = url;
+        pendingBlobs.put(p.id, p);
+
+        // 1) Grab the bytes right now, while the blob still exists.
+        if (url.startsWith("data:")) {
+            loadDataUrlNow(p, url);
+        } else {
+            grabBlobNow(p, url);
+        }
+
+        // 2) Show the ad. When it is finished (reward earned) the save happens
+        //    as soon as the bytes are in.
+        showRewardedAdThen(() -> {
+            synchronized (p) { p.adDone = true; }
+            finishBlobIfReady(p);
+        }, () -> pendingBlobs.remove(p.id));
     }
 
-    private void startPendingBlobDownload() {
-        if (pendingBlobUrl == null) return;
-        String url = pendingBlobUrl;
-        String mime = pendingBlobMime;
-        String disp = pendingBlobDisposition;
-        pendingBlobUrl = null;
-        pendingBlobMime = null;
-        pendingBlobDisposition = null;
-        fetchBlobViaJs(url, mime, disp);
+    /** Decode a data: URL natively (no JavaScript needed). */
+    private void loadDataUrlNow(PendingBlob p, String url) {
+        try {
+            int comma = url.indexOf(',');
+            if (comma < 0) throw new IllegalArgumentException("bad data url");
+            String header = url.substring(5, comma);
+            String payload = url.substring(comma + 1);
+            byte[] bytes;
+            if (header.endsWith(";base64")) {
+                bytes = android.util.Base64.decode(payload, android.util.Base64.DEFAULT);
+                header = header.substring(0, header.length() - 7);
+            } else {
+                bytes = Uri.decode(payload).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            }
+            int semi = header.indexOf(';');
+            String m = semi >= 0 ? header.substring(0, semi) : header;
+            if (m != null && !m.isEmpty()) p.mime = m;
+            synchronized (p) {
+                p.data.write(bytes, 0, bytes.length);
+                p.dataReady = true;
+            }
+        } catch (Throwable t) {
+            synchronized (p) { p.error = String.valueOf(t.getMessage()); }
+        }
+    }
+
+    /** Read the blob inside the page and stream it to native code in base64 chunks. */
+    private void grabBlobNow(PendingBlob p, String url) {
+        String quotedUrl = org.json.JSONObject.quote(url);
+        String js =
+            "(function(id,u){try{"
+          + "fetch(u).then(function(r){return r.blob();}).then(function(b){"
+          + "var rd=new FileReader();"
+          + "rd.onloadend=function(){try{"
+          + "var d=rd.result||'';var i=d.indexOf(',');var s=i>=0?d.substring(i+1):d;"
+          + "var n=262144;" // multiple of 4, so every chunk decodes on its own
+          + "for(var o=0;o<s.length;o+=n){Git2AppDownload.blobChunk(id,s.substring(o,o+n));}"
+          + "Git2AppDownload.blobDone(id,b.type||'');"
+          + "}catch(e){Git2AppDownload.blobError(id,String(e));}};"
+          + "rd.onerror=function(){Git2AppDownload.blobError(id,'read error');};"
+          + "rd.readAsDataURL(b);"
+          + "}).catch(function(e){Git2AppDownload.blobError(id,String(e));});"
+          + "}catch(e){Git2AppDownload.blobError(id,String(e));}})(" + p.id + "," + quotedUrl + ");";
+        runOnUiThread(() -> webView.evaluateJavascript(js, null));
+    }
+
+    /** Saves the file once the ad is finished AND the bytes have arrived. */
+    private void finishBlobIfReady(final PendingBlob p) {
+        synchronized (p) {
+            if (p.finished) return;
+            if (!p.adDone) return;
+            if (!p.dataReady && p.error == null) return;
+            p.finished = true;
+        }
+        pendingBlobs.remove(p.id);
+        new Thread(() -> {
+            String best = p.mime;
+            String fileName = android.webkit.URLUtil.guessFileName(
+                (p.sourceUrl == null || p.sourceUrl.isEmpty()) ? "download" : p.sourceUrl, p.disposition, best);
+            if (p.error != null) {
+                notifyDownloadComplete(p.notifId, fileName, false, p.error);
+                final String em = p.error;
+                runOnUiThread(() -> android.widget.Toast.makeText(MainActivity.this, "Download failed: " + em, android.widget.Toast.LENGTH_LONG).show());
+                return;
+            }
+            notifyDownloadProgress(p.notifId, fileName);
+            saveBytes(p.data.toByteArray(), fileName, best == null || best.isEmpty() ? "application/octet-stream" : best, p.notifId);
+        }).start();
     }
 
     private void showRewardedAdThen(final Runnable proceed) {
+        showRewardedAdThen(proceed, null);
+    }
+
+    private void showRewardedAdThen(final Runnable proceed, final Runnable cancel) {
         if (rewardedAd != null) {
             final boolean[] rewarded = { false };
             rewardedAd.setFullScreenContentCallback(new com.google.android.gms.ads.FullScreenContentCallback() {
@@ -423,6 +520,7 @@ public class MainActivity extends AppCompatActivity {
                         // Ad fully watched — start the download now that the ad UI is gone.
                         proceed.run();
                     } else {
+                        if (cancel != null) cancel.run();
                         android.widget.Toast.makeText(MainActivity.this, "Watch the ad to start your download", android.widget.Toast.LENGTH_SHORT).show();
                     }
                 }
@@ -538,6 +636,8 @@ public class MainActivity extends AppCompatActivity {
             request.addRequestHeader("User-Agent", userAgent != null ? userAgent : webView.getSettings().getUserAgentString());
             String cookies = android.webkit.CookieManager.getInstance().getCookie(url);
             if (cookies != null) request.addRequestHeader("Cookie", cookies);
+            String referer = webView.getUrl();
+            if (referer != null) request.addRequestHeader("Referer", referer);
             request.setTitle(fileName);
             request.setDescription("Downloading " + fileName);
             request.setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
@@ -555,101 +655,92 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /**
-     * Blob/data URLs can't be read by DownloadManager. Fetch them in the WebView,
-     * convert to base64, and pass back through the JS bridge to write to Downloads.
-     */
-    private int currentBlobNotifId = 0;
-    private String currentBlobFileName = "download";
+    /** Writes bytes into the public Downloads folder and posts the completion notification. */
+    private void saveBytes(byte[] bytes, String fileName, String safeMime, int notifId) {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                // Scoped storage: use MediaStore on Android 10+
+                android.content.ContentValues values = new android.content.ContentValues();
+                values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName);
+                values.put(android.provider.MediaStore.Downloads.MIME_TYPE, safeMime);
+                values.put(android.provider.MediaStore.Downloads.IS_PENDING, 1);
 
-    private void fetchBlobViaJs(String url, String mimetype, String contentDisposition) {
-        String safeUrl = url.replace("'", "\'");
-        String safeMime = (mimetype == null ? "" : mimetype).replace("'", "\'");
-        String safeDisp = (contentDisposition == null ? "" : contentDisposition).replace("'", "\'");
-        currentBlobFileName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype);
-        currentBlobNotifId = nextDownloadNotifId();
-        notifyDownloadProgress(currentBlobNotifId, currentBlobFileName);
-        runOnUiThread(() -> android.widget.Toast.makeText(MainActivity.this, "Downloading " + currentBlobFileName + "…", android.widget.Toast.LENGTH_SHORT).show());
-        String js =
-            "(function(){try{"
-          + "fetch('" + safeUrl + "').then(function(r){return r.blob();}).then(function(b){"
-          + "var reader=new FileReader();"
-          + "reader.onloadend=function(){"
-          + "var d=reader.result||'';var i=d.indexOf(',');"
-          + "var base64=i>=0?d.substring(i+1):d;"
-          + "Git2AppDownload.saveBase64(base64,'" + safeMime + "','" + safeDisp + "','" + safeUrl + "');"
-          + "};reader.readAsDataURL(b);"
-          + "}).catch(function(e){Git2AppDownload.reportError(String(e));});"
-          + "}catch(e){Git2AppDownload.reportError(String(e));}})();";
-        runOnUiThread(() -> webView.evaluateJavascript(js, null));
+                android.content.ContentResolver resolver = getContentResolver();
+                android.net.Uri uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) throw new java.io.IOException("MediaStore insert returned null");
+
+                java.io.OutputStream os = resolver.openOutputStream(uri);
+                if (os == null) throw new java.io.IOException("Could not open output stream");
+                try {
+                    os.write(bytes);
+                    os.flush();
+                } finally {
+                    os.close();
+                }
+
+                android.content.ContentValues done = new android.content.ContentValues();
+                done.put(android.provider.MediaStore.Downloads.IS_PENDING, 0);
+                resolver.update(uri, done, null, null);
+            } else {
+                // Pre-scoped-storage: direct file write + DownloadManager registration
+                java.io.File dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
+                if (!dir.exists()) dir.mkdirs();
+                java.io.File out = new java.io.File(dir, fileName);
+                java.io.FileOutputStream fos = new java.io.FileOutputStream(out);
+                fos.write(bytes);
+                fos.close();
+                try {
+                    android.app.DownloadManager dm = (android.app.DownloadManager) getSystemService(android.content.Context.DOWNLOAD_SERVICE);
+                    if (dm != null) {
+                        dm.addCompletedDownload(fileName, fileName, true, safeMime,
+                            out.getAbsolutePath(), bytes.length, true);
+                    }
+                } catch (Throwable ignored) {}
+            }
+
+            final String fn = fileName;
+            notifyDownloadComplete(notifId, fn, true, null);
+            runOnUiThread(() -> android.widget.Toast.makeText(MainActivity.this, "Saved " + fn + " to Downloads", android.widget.Toast.LENGTH_LONG).show());
+        } catch (Throwable t) {
+            final String msg = t.getMessage();
+            notifyDownloadComplete(notifId, fileName, false, msg);
+            runOnUiThread(() -> android.widget.Toast.makeText(MainActivity.this, "Download failed: " + msg, android.widget.Toast.LENGTH_LONG).show());
+        }
     }
 
     public class Git2AppDownloadBridge {
         @android.webkit.JavascriptInterface
-        public void saveBase64(String base64, String mimetype, String contentDisposition, String sourceUrl) {
+        public void blobChunk(int id, String base64Chunk) {
+            PendingBlob p = pendingBlobs.get(id);
+            if (p == null || base64Chunk == null) return;
             try {
-                byte[] bytes = android.util.Base64.decode(base64, android.util.Base64.DEFAULT);
-                String fileName = android.webkit.URLUtil.guessFileName(
-                    (sourceUrl == null || sourceUrl.isEmpty()) ? "download" : sourceUrl,
-                    contentDisposition,
-                    mimetype
-                );
-                String safeMime = (mimetype == null || mimetype.isEmpty()) ? "application/octet-stream" : mimetype;
-
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                    // Scoped storage: use MediaStore on Android 10+
-                    android.content.ContentValues values = new android.content.ContentValues();
-                    values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName);
-                    values.put(android.provider.MediaStore.Downloads.MIME_TYPE, safeMime);
-                    values.put(android.provider.MediaStore.Downloads.IS_PENDING, 1);
-
-                    android.content.ContentResolver resolver = getContentResolver();
-                    android.net.Uri uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-                    if (uri == null) throw new java.io.IOException("MediaStore insert returned null");
-
-                    java.io.OutputStream os = resolver.openOutputStream(uri);
-                    if (os == null) throw new java.io.IOException("Could not open output stream");
-                    try {
-                        os.write(bytes);
-                        os.flush();
-                    } finally {
-                        os.close();
-                    }
-
-                    android.content.ContentValues done = new android.content.ContentValues();
-                    done.put(android.provider.MediaStore.Downloads.IS_PENDING, 0);
-                    resolver.update(uri, done, null, null);
-                } else {
-                    // Pre-scoped-storage: direct file write + DownloadManager registration
-                    java.io.File dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS);
-                    if (!dir.exists()) dir.mkdirs();
-                    java.io.File out = new java.io.File(dir, fileName);
-                    java.io.FileOutputStream fos = new java.io.FileOutputStream(out);
-                    fos.write(bytes);
-                    fos.close();
-                    try {
-                        android.app.DownloadManager dm = (android.app.DownloadManager) getSystemService(android.content.Context.DOWNLOAD_SERVICE);
-                        if (dm != null) {
-                            dm.addCompletedDownload(fileName, fileName, true, safeMime,
-                                out.getAbsolutePath(), bytes.length, true);
-                        }
-                    } catch (Throwable ignored) {}
-                }
-
-                final String fn = fileName;
-                notifyDownloadComplete(currentBlobNotifId, fn, true, null);
-                runOnUiThread(() -> android.widget.Toast.makeText(MainActivity.this, "Saved " + fn + " to Downloads", android.widget.Toast.LENGTH_LONG).show());
+                byte[] part = android.util.Base64.decode(base64Chunk, android.util.Base64.DEFAULT);
+                synchronized (p) { p.data.write(part, 0, part.length); }
             } catch (Throwable t) {
-                final String msg = t.getMessage();
-                notifyDownloadComplete(currentBlobNotifId, currentBlobFileName, false, msg);
-                runOnUiThread(() -> android.widget.Toast.makeText(MainActivity.this, "Download failed: " + msg, android.widget.Toast.LENGTH_LONG).show());
+                synchronized (p) { p.error = String.valueOf(t.getMessage()); }
             }
         }
 
         @android.webkit.JavascriptInterface
-        public void reportError(String message) {
-            notifyDownloadComplete(currentBlobNotifId, currentBlobFileName, false, message);
-            runOnUiThread(() -> android.widget.Toast.makeText(MainActivity.this, "Download failed: " + message, android.widget.Toast.LENGTH_LONG).show());
+        public void blobDone(int id, String blobType) {
+            PendingBlob p = pendingBlobs.get(id);
+            if (p == null) return;
+            synchronized (p) {
+                if (blobType != null && !blobType.isEmpty()
+                        && (p.mime == null || p.mime.isEmpty() || "application/octet-stream".equals(p.mime))) {
+                    p.mime = blobType;
+                }
+                p.dataReady = true;
+            }
+            finishBlobIfReady(p);
+        }
+
+        @android.webkit.JavascriptInterface
+        public void blobError(int id, String message) {
+            PendingBlob p = pendingBlobs.get(id);
+            if (p == null) return;
+            synchronized (p) { p.error = message == null ? "error" : message; }
+            finishBlobIfReady(p);
         }
     }
 
