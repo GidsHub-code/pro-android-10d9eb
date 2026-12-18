@@ -18,7 +18,7 @@ android {
         applicationId "yfetch.pro"
         minSdk 25
         targetSdk 36
-        versionCode 9.5
+        versionCode 10
         versionName "2.5"
 
         manifestPlaceholders = [
