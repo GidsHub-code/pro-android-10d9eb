@@ -433,7 +433,7 @@ public class MainActivity extends AppCompatActivity {
         p.sourceUrl = url;
         pendingBlobs.put(p.id, p);
         try {
-            p.file = java.io.File.createTempFile("dl", ".tmp", getCacheDir());
+            p.file = java.io.File.createTempFile("yfetch_dl_", ".tmp", getCacheDir());
             p.out = new java.io.BufferedOutputStream(new java.io.FileOutputStream(p.file), 65536);
         } catch (Throwable t) {
             p.error = "Cannot create temp file: " + t.getMessage();
