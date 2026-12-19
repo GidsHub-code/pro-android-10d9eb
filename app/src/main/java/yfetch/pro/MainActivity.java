@@ -65,7 +65,20 @@ public class MainActivity extends AppCompatActivity {
         String mime;
         String disposition;
         String sourceUrl;
-        final java.io.ByteArrayOutputStream data = new java.io.ByteArrayOutputStream();
+        // Bytes are streamed to a cache file (not RAM) so large videos (mp4) don't run out of memory.
+        java.io.File file;
+        java.io.OutputStream out;
+        void append(byte[] b, int off, int len) throws java.io.IOException {
+            if (out != null) out.write(b, off, len);
+        }
+        void closeOut() {
+            try { if (out != null) out.close(); } catch (Throwable ignored) {}
+            out = null;
+        }
+        void discard() {
+            closeOut();
+            try { if (file != null) file.delete(); } catch (Throwable ignored) {}
+        }
         boolean dataReady = false;
         boolean adDone = false;
         boolean finished = false;
@@ -419,6 +432,12 @@ public class MainActivity extends AppCompatActivity {
         p.disposition = contentDisposition;
         p.sourceUrl = url;
         pendingBlobs.put(p.id, p);
+        try {
+            p.file = java.io.File.createTempFile("dl", ".tmp", getCacheDir());
+            p.out = new java.io.BufferedOutputStream(new java.io.FileOutputStream(p.file), 65536);
+        } catch (Throwable t) {
+            p.error = "Cannot create temp file: " + t.getMessage();
+        }
 
         // 1) Grab the bytes right now, while the blob still exists.
         if (url.startsWith("data:")) {
@@ -432,7 +451,7 @@ public class MainActivity extends AppCompatActivity {
         showRewardedAdThen(() -> {
             synchronized (p) { p.adDone = true; }
             finishBlobIfReady(p);
-        }, () -> pendingBlobs.remove(p.id));
+        }, () -> { pendingBlobs.remove(p.id); p.discard(); });
     }
 
     /** Decode a data: URL natively (no JavaScript needed). */
@@ -453,7 +472,8 @@ public class MainActivity extends AppCompatActivity {
             String m = semi >= 0 ? header.substring(0, semi) : header;
             if (m != null && !m.isEmpty()) p.mime = m;
             synchronized (p) {
-                p.data.write(bytes, 0, bytes.length);
+                p.append(bytes, 0, bytes.length);
+                p.closeOut();
                 p.dataReady = true;
             }
         } catch (Throwable t) {
@@ -467,15 +487,19 @@ public class MainActivity extends AppCompatActivity {
         String js =
             "(function(id,u){try{"
           + "fetch(u).then(function(r){return r.blob();}).then(function(b){"
+          + "var CH=1048576,o=0;"                       // read 1 MB at a time: safe for big videos
+          + "function next(){"
+          + "if(o>=b.size){Git2AppDownload.blobDone(id,b.type||'');return;}"
           + "var rd=new FileReader();"
           + "rd.onloadend=function(){try{"
-          + "var d=rd.result||'';var i=d.indexOf(',');var s=i>=0?d.substring(i+1):d;"
-          + "var n=262144;" // multiple of 4, so every chunk decodes on its own
-          + "for(var o=0;o<s.length;o+=n){Git2AppDownload.blobChunk(id,s.substring(o,o+n));}"
-          + "Git2AppDownload.blobDone(id,b.type||'');"
+          + "var d=rd.result||'';var i=d.indexOf(',');"
+          + "Git2AppDownload.blobChunk(id,i>=0?d.substring(i+1):d);"
+          + "o+=CH;setTimeout(next,0);"
           + "}catch(e){Git2AppDownload.blobError(id,String(e));}};"
           + "rd.onerror=function(){Git2AppDownload.blobError(id,'read error');};"
-          + "rd.readAsDataURL(b);"
+          + "rd.readAsDataURL(b.slice(o,o+CH));"
+          + "}"
+          + "next();"
           + "}).catch(function(e){Git2AppDownload.blobError(id,String(e));});"
           + "}catch(e){Git2AppDownload.blobError(id,String(e));}})(" + p.id + "," + quotedUrl + ");";
         runOnUiThread(() -> webView.evaluateJavascript(js, null));
@@ -495,13 +519,16 @@ public class MainActivity extends AppCompatActivity {
             String fileName = android.webkit.URLUtil.guessFileName(
                 (p.sourceUrl == null || p.sourceUrl.isEmpty()) ? "download" : p.sourceUrl, p.disposition, best);
             if (p.error != null) {
+                p.discard();
                 notifyDownloadComplete(p.notifId, fileName, false, p.error);
                 final String em = p.error;
                 runOnUiThread(() -> android.widget.Toast.makeText(MainActivity.this, "Download failed: " + em, android.widget.Toast.LENGTH_LONG).show());
                 return;
             }
             notifyDownloadProgress(p.notifId, fileName);
-            saveBytes(p.data.toByteArray(), fileName, best == null || best.isEmpty() ? "application/octet-stream" : best, p.notifId);
+            p.closeOut();
+            saveFile(p.file, fileName, best == null || best.isEmpty() ? "application/octet-stream" : best, p.notifId);
+            p.discard();
         }).start();
     }
 
@@ -655,9 +682,10 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    /** Writes bytes into the public Downloads folder and posts the completion notification. */
-    private void saveBytes(byte[] bytes, String fileName, String safeMime, int notifId) {
+    /** Copies a cache file into the public Downloads folder and posts the completion notification. */
+    private void saveFile(java.io.File src, String fileName, String safeMime, int notifId) {
         try {
+            long length = src.length();
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 // Scoped storage: use MediaStore on Android 10+
                 android.content.ContentValues values = new android.content.ContentValues();
@@ -672,8 +700,7 @@ public class MainActivity extends AppCompatActivity {
                 java.io.OutputStream os = resolver.openOutputStream(uri);
                 if (os == null) throw new java.io.IOException("Could not open output stream");
                 try {
-                    os.write(bytes);
-                    os.flush();
+                    copyStream(src, os);
                 } finally {
                     os.close();
                 }
@@ -687,13 +714,16 @@ public class MainActivity extends AppCompatActivity {
                 if (!dir.exists()) dir.mkdirs();
                 java.io.File out = new java.io.File(dir, fileName);
                 java.io.FileOutputStream fos = new java.io.FileOutputStream(out);
-                fos.write(bytes);
-                fos.close();
+                try {
+                    copyStream(src, fos);
+                } finally {
+                    fos.close();
+                }
                 try {
                     android.app.DownloadManager dm = (android.app.DownloadManager) getSystemService(android.content.Context.DOWNLOAD_SERVICE);
                     if (dm != null) {
                         dm.addCompletedDownload(fileName, fileName, true, safeMime,
-                            out.getAbsolutePath(), bytes.length, true);
+                            out.getAbsolutePath(), length, true);
                     }
                 } catch (Throwable ignored) {}
             }
@@ -708,6 +738,18 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private static void copyStream(java.io.File src, java.io.OutputStream os) throws java.io.IOException {
+        java.io.InputStream in = new java.io.FileInputStream(src);
+        try {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) os.write(buf, 0, n);
+            os.flush();
+        } finally {
+            in.close();
+        }
+    }
+
     public class Git2AppDownloadBridge {
         @android.webkit.JavascriptInterface
         public void blobChunk(int id, String base64Chunk) {
@@ -715,7 +757,7 @@ public class MainActivity extends AppCompatActivity {
             if (p == null || base64Chunk == null) return;
             try {
                 byte[] part = android.util.Base64.decode(base64Chunk, android.util.Base64.DEFAULT);
-                synchronized (p) { p.data.write(part, 0, part.length); }
+                synchronized (p) { p.append(part, 0, part.length); }
             } catch (Throwable t) {
                 synchronized (p) { p.error = String.valueOf(t.getMessage()); }
             }
@@ -730,6 +772,7 @@ public class MainActivity extends AppCompatActivity {
                         && (p.mime == null || p.mime.isEmpty() || "application/octet-stream".equals(p.mime))) {
                     p.mime = blobType;
                 }
+                p.closeOut();
                 p.dataReady = true;
             }
             finishBlobIfReady(p);
