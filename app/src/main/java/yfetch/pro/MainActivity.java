@@ -33,6 +33,8 @@ public class MainActivity extends AppCompatActivity {
     private com.google.android.gms.ads.AdView adView;
     private com.google.android.gms.ads.rewarded.RewardedAd rewardedAd;
     private boolean rewardedLoading = false;
+    private com.google.android.gms.ads.rewardedinterstitial.RewardedInterstitialAd rewardedInterstitialAd;
+    private boolean rewardedInterstitialLoading = false;
     private com.google.android.gms.ads.nativead.NativeAd currentNativeAd;
     private int downloadNotifId = 9000;
     private ValueCallback<Uri[]> fileChooserCallback;
@@ -95,6 +97,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String HOST = "yfetch.nnadigideon17.workers.dev";
     private static final int REQ_PERMISSIONS = 4242;
     private static final String REWARDED_AD_UNIT_ID = "ca-app-pub-9769231127538087/1162656976";
+    private static final String REWARDED_INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-9769231127538087/1151255826";
     private static final String NATIVE_AD_UNIT_ID = "ca-app-pub-9769231127538087/5145544685";
     private static final String DOWNLOAD_CHANNEL_ID = "git2app_downloads";
 
@@ -139,6 +142,7 @@ public class MainActivity extends AppCompatActivity {
                 } catch (Throwable ignored) {}
             }
             loadRewardedAd();
+            loadRewardedInterstitialAd();
             loadNativeAd();
         });
 
@@ -632,10 +636,74 @@ public class MainActivity extends AppCompatActivity {
                 // Just record that the reward was earned; actual download runs on dismissal.
                 rewarded[0] = true;
             });
-        } else {
-            // Ad not ready yet — start loading and let the download proceed so the user isn't blocked.
+        } else if (rewardedInterstitialAd != null) {
+            // Rewarded ad not ready: fall back to the rewarded INTERSTITIAL.
+            // Google policy: show an intro screen that lets the user opt out first.
             loadRewardedAd();
+            showRewardedInterstitialThen(proceed, cancel);
+        } else {
+            // No ad ready yet — start loading and let the download proceed so the user isn't blocked.
+            loadRewardedAd();
+            loadRewardedInterstitialAd();
             proceed.run();
+        }
+    }
+
+    private void showRewardedInterstitialThen(final Runnable proceed, final Runnable cancel) {
+        new androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Start your download")
+            .setMessage("Watch a short ad to start your download.")
+            .setCancelable(false)
+            .setNegativeButton("No thanks", (d, w) -> { if (cancel != null) cancel.run(); })
+            .setPositiveButton("Watch ad", (d, w) -> {
+                final com.google.android.gms.ads.rewardedinterstitial.RewardedInterstitialAd ad = rewardedInterstitialAd;
+                if (ad == null) { proceed.run(); return; }
+                final boolean[] rewarded = { false };
+                ad.setFullScreenContentCallback(new com.google.android.gms.ads.FullScreenContentCallback() {
+                    @Override public void onAdDismissedFullScreenContent() {
+                        rewardedInterstitialAd = null;
+                        loadRewardedInterstitialAd();
+                        if (rewarded[0]) {
+                            proceed.run();
+                        } else {
+                            if (cancel != null) cancel.run();
+                            android.widget.Toast.makeText(MainActivity.this, "Watch the ad to start your download", android.widget.Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                    @Override public void onAdFailedToShowFullScreenContent(com.google.android.gms.ads.AdError adError) {
+                        rewardedInterstitialAd = null;
+                        loadRewardedInterstitialAd();
+                        proceed.run();
+                    }
+                });
+                ad.show(MainActivity.this, rewardItem -> { rewarded[0] = true; });
+            })
+            .show();
+    }
+
+    private void loadRewardedInterstitialAd() {
+        if (rewardedInterstitialAd != null || rewardedInterstitialLoading) return;
+        rewardedInterstitialLoading = true;
+        try {
+            com.google.android.gms.ads.rewardedinterstitial.RewardedInterstitialAd.load(
+                this,
+                REWARDED_INTERSTITIAL_AD_UNIT_ID,
+                new com.google.android.gms.ads.AdRequest.Builder().build(),
+                new com.google.android.gms.ads.rewardedinterstitial.RewardedInterstitialAdLoadCallback() {
+                    @Override
+                    public void onAdLoaded(com.google.android.gms.ads.rewardedinterstitial.RewardedInterstitialAd ad) {
+                        rewardedInterstitialAd = ad;
+                        rewardedInterstitialLoading = false;
+                    }
+                    @Override
+                    public void onAdFailedToLoad(com.google.android.gms.ads.LoadAdError adError) {
+                        rewardedInterstitialAd = null;
+                        rewardedInterstitialLoading = false;
+                    }
+                }
+            );
+        } catch (Throwable t) {
+            rewardedInterstitialLoading = false;
         }
     }
 
