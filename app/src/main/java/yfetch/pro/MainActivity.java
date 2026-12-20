@@ -46,6 +46,8 @@ public class MainActivity extends AppCompatActivity {
     // Max photos/videos selectable at once when the page allows multiple files (must be 2..100).
     private static final int MAX_PICK_ITEMS = 30;
     private PermissionRequest pendingWebPermissionRequest;
+    // true while the system FILE picker (PDF/DOCX) is open instead of the Photo Picker
+    private boolean docPickerMode = false;
 
     // Pending download details (queued while rewarded ad is shown)
     private String pendingDlUrl;
@@ -189,6 +191,21 @@ public class MainActivity extends AppCompatActivity {
                     // back to the system document picker automatically.
                     String[] accept = params.getAcceptTypes();
                     boolean multiple = params.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
+
+                    // PDF / DOCX / other documents: open the system FILE picker instead of Photos.
+                    java.util.ArrayList<String> docMimes = documentMimeTypesFor(accept);
+                    if (docMimes != null) {
+                        docPickerMode = true;
+                        pickerContract = null;
+                        Intent docIntent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                        docIntent.addCategory(Intent.CATEGORY_OPENABLE);
+                        docIntent.setType("*/*");
+                        docIntent.putExtra(Intent.EXTRA_MIME_TYPES, docMimes.toArray(new String[0]));
+                        if (multiple) docIntent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                        fileChooserLauncher.launch(docIntent);
+                        return true;
+                    }
+                    docPickerMode = false;
                     pickerContract = multiple ? pickMultipleContract : pickSingleContract;
                     PickVisualMediaRequest req = new PickVisualMediaRequest.Builder()
                         .setMediaType(visualMediaTypeFor(accept))
@@ -306,7 +323,21 @@ public class MainActivity extends AppCompatActivity {
                 if (fileChooserCallback == null) return;
                 Uri[] uris = null;
                 java.util.ArrayList<Uri> picked = new java.util.ArrayList<>();
-                if (pickerContract != null && result.getResultCode() == RESULT_OK) {
+                if (docPickerMode) {
+                    // File picker result: a single Uri or a ClipData with several.
+                    Intent data = result.getData();
+                    if (result.getResultCode() == RESULT_OK && data != null) {
+                        android.content.ClipData clip = data.getClipData();
+                        if (clip != null) {
+                            for (int i = 0; i < clip.getItemCount(); i++) {
+                                Uri u = clip.getItemAt(i).getUri();
+                                if (u != null) picked.add(u);
+                            }
+                        } else if (data.getData() != null) {
+                            picked.add(data.getData());
+                        }
+                    }
+                } else if (pickerContract != null && result.getResultCode() == RESULT_OK) {
                     Object parsed = pickerContract.parseResult(result.getResultCode(), result.getData());
                     if (parsed instanceof Uri) {
                         picked.add((Uri) parsed);
@@ -320,8 +351,48 @@ public class MainActivity extends AppCompatActivity {
                 fileChooserCallback.onReceiveValue(uris);
                 fileChooserCallback = null;
                 pickerContract = null;
+                docPickerMode = false;
             }
         );
+    }
+
+    /**
+     * If the page's accept types ask for documents (pdf, doc, docx, txt, ...), returns the list of
+     * MIME types for the system file picker. Returns null when the page only wants photos/videos
+     * (or doesn't say), so the Photo Picker is used as before.
+     */
+    private java.util.ArrayList<String> documentMimeTypesFor(String[] accept) {
+        if (accept == null) return null;
+        java.util.LinkedHashSet<String> mimes = new java.util.LinkedHashSet<>();
+        boolean wantsDocument = false;
+        for (String a : accept) {
+            if (a == null) continue;
+            String t = a.trim().toLowerCase(java.util.Locale.ROOT);
+            if (t.isEmpty() || t.equals("*/*")) continue;
+            if (t.startsWith("image/") || t.startsWith("video/")) { mimes.add(t); continue; }
+            if (t.startsWith(".")) {
+                String ext = t.substring(1);
+                String m;
+                switch (ext) {
+                    case "pdf":  m = "application/pdf"; break;
+                    case "doc":  m = "application/msword"; break;
+                    case "docx": m = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"; break;
+                    default:
+                        m = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+                }
+                if (m != null) {
+                    mimes.add(m);
+                    if (m.startsWith("image/") || m.startsWith("video/")) continue;
+                    wantsDocument = true;
+                }
+                continue;
+            }
+            // A MIME type that is not image/video (application/pdf, text/plain, ...)
+            mimes.add(t);
+            wantsDocument = true;
+        }
+        if (!wantsDocument || mimes.isEmpty()) return null;
+        return new java.util.ArrayList<>(mimes);
     }
 
     /** Picks ImageOnly / VideoOnly / ImageAndVideo from the page's accept types. */
